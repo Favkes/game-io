@@ -15,12 +15,21 @@ char buffer[256];
 void * socketThread(void *arg)
 {
     int newSocket = *((int *)arg);
-    int n;
     char client_message_local[256];
-    bzero(client_message_local, sizeof client_message_local);
-    
-    n = recv(newSocket, client_message_local, sizeof client_message_local, 0);
-    printf("%s\n",client_message_local);
+    // char message_out[256];
+    int n;
+
+    while (1) {
+        // in
+        bzero(client_message_local, sizeof client_message_local);
+        
+        n = recv(newSocket, client_message_local, sizeof client_message_local, 0);
+        printf("%d: %s\n", newSocket, client_message_local);
+
+        if (send(newSocket, client_message_local, strlen(client_message_local), 0) < 0) {
+            printf("Send to %d failed.\n", newSocket);
+        }
+    }
 
     close(newSocket);
     pthread_exit(NULL);

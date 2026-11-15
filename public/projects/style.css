@@ -1,0 +1,24 @@
+
+table {
+    border-collapse: collapse;
+}
+
+th,
+td {
+    padding: 8px 14px;
+    border: 1px solid #ccc;
+    text-align: left;
+    font-size: x-large;
+}
+
+.download.unavailable {
+    color: #888;
+    opacity: 0.6;
+    text-decoration: none;
+    pointer-events: none;
+    cursor: default;
+}
+
+.sidenote {
+    color: #888;
+}

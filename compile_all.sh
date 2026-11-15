@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
 
-gcc -lpthread server.cpp -o server.run
-gcc client.cpp -o client.run
+g++ --std=c++20 -Wall -Wextra -pthread server.cpp -o server.run
+g++ client.cpp -o client.run
 echo Compiled all.

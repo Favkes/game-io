@@ -10,6 +10,7 @@
 
 #include <thread>
 #include <string>
+#include <strings.h> // strcasecmp()
 #include <iostream>
 #include <format>   // format()
 #include <string_view>
@@ -20,12 +21,11 @@
 #include <filesystem> // paths logic
 #include <algorithm> // any_of(), find()
 #include <map>
-//gcc program.c -lpthread -Wall -o outfile Remember to link pthread bib
+#include <openssl/evp.h> // SHA-1
 
 
 #define CLIENT_MESSAGE_SIZE 512
 char client_message[CLIENT_MESSAGE_SIZE];
-// char buffer[256];
 
 
 namespace fs = std::filesystem;
@@ -33,12 +33,68 @@ const fs::path ROOT_DIR = fs::canonical("public");
 const std::map<std::string, std::string> MIME_TYPES{
     {".html", "text/html; charset=utf-8"},
     {".css", "text/css"},
+    {".js", "text/javascript"},
     {".json", "application/json"},
     {".gif", "image/gif"},
     {".png", "image/png"},
     {".jpg", "image/jpeg"},
     {".jpeg", "image/jpeg"}
 };
+
+
+std::optional<std::string> map_get(
+    const std::map<std::string, std::string>& map, 
+    const std::string& key) {
+    
+    const auto it = map.find(key);
+    if (it == map.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+
+// NOTE: This entire function was written by ChatGPT and NOT reviewed
+std::string calculateWebSocketAccept(const std::string& ws_key) {
+    // add 258EAFA5-E914-47DA-95CA-C5AB0DC85B11
+    // calculate SHA-1
+    // encode in base64 (20 bytes of the hash)
+
+    const std::string input = ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    unsigned char hash[EVP_MAX_MD_SIZE];
+    unsigned int hash_size = 0;
+
+    if (EVP_Digest(input.data(), input.size(), hash, &hash_size,
+                    EVP_sha1(), nullptr) != 1 || hash_size != 20) {
+        return {};
+    }
+
+    unsigned char encoded[29]; // 28 Base64 digits + '\0'
+    const int size = EVP_EncodeBlock(encoded, hash, 20);
+
+    return std::string(reinterpret_cast<const char*>(encoded), size);
+}
+
+
+// NOTE: This entire function was written by ChatGPT and NOT reviewed
+bool isGETConnectionUpgrade(std::map<std::string, std::string> headers) {
+    std::istringstream connection(map_get(headers, "Connection").value_or(""));
+
+    for (std::string token; std::getline(connection, token, ','); ) {
+        const auto first = token.find_first_not_of(" \t");
+        if (first == std::string::npos) continue;
+
+        const auto last = token.find_last_not_of(" \t");
+        token = token.substr(first, last - first + 1);
+
+        if (token.size() == 7 && strcasecmp(token.c_str(), "Upgrade") == 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
 
 
 bool isExtensionLegal(std::string ext) {
@@ -52,8 +108,6 @@ std::optional<std::string> getExtensionMIMEType(std::string ext) {
     }
     return it->second;
 }
-
-
 
 std::optional<std::string> getFileContents(fs::path path) {
     std::ifstream t(path.string());
@@ -69,7 +123,7 @@ struct HttpResponse {
     std::string content_type = "text/html; charset=utf-8";
 
     std::string status = "404 Not Found";
-    std::map<std::string, std::string> additional_headers = {};
+    std::map<std::string, std::string> additional_headers = {{"Connection", "close"}};
 };
 
 HttpResponse handleGet(std::string path_str) {
@@ -118,7 +172,7 @@ HttpResponse handleGet(std::string path_str) {
             return HttpResponse{
                 .body = "",
                 .status = "302 Found",
-                .additional_headers = {{"Location", path_str + "/"}}
+                .additional_headers = {{"Location", path_str + "/"}, {"Connection", "close"}}
             };
         }
         // see if there's an index.html
@@ -153,9 +207,15 @@ int send_response(
         additional_headers += std::format("{}: {}\r\n", header.first, header.second);
     }
 
+    if (response.status == "101 Switching Protocols") {
+        const auto packet = std::format(
+            "HTTP/1.1 {}\r\n{}\r\n", response.status, additional_headers
+        );
+        return send(socket, packet.data(), packet.size(), 0);
+    }
+
     std::string outgoing_packet = std::format(
         "HTTP/1.1 {}\r\n"
-        "Connection: close\r\n"
         "{}"
         "Content-Type: {}\r\n"
         "Content-Length: {}\r\n"
@@ -172,12 +232,39 @@ int send_response(
 }
 
 
+void handleWebSocket(int clientSocket) {
+    char incoming_buffer[CLIENT_MESSAGE_SIZE];
+    int n;
+
+    std::string incoming_total;
+
+    while (1) {
+        n = recv(clientSocket, incoming_buffer, sizeof incoming_buffer, 0);
+        if (n < 0) {
+            fprintf(stderr, "%d encountered an error %d, disconnecting gracefully.\n", clientSocket, n);
+            break;
+        }
+        if (n == 0) {
+            printf("%d left.\n", clientSocket);
+            break;
+        }
+
+        incoming_total.append(incoming_buffer, n);
+        printf("ws n%d > '", n);
+        for (ssize_t i = 0; i < n; ++i) {
+            const unsigned int byte = static_cast<unsigned char>(incoming_buffer[i]);
+            printf("%02X ", byte);
+        }
+        printf("'\n");
+
+        break;  // TODO: remove
+    }
+}
+
 
 void socketThread(int clientSocket)
 {
-    // int newSocket = *((int *)arg);
     char incoming_buffer[CLIENT_MESSAGE_SIZE];
-    // char message_out[256];
     int n;
 
     std::string incoming_total;
@@ -230,10 +317,63 @@ void socketThread(int clientSocket)
         // method == "GET", path == "/", version == "HTTP/1.1" (for example)
 
 
+
+        // parse headers
+        std::map<std::string, std::string> headers = {};
+        auto headers_str = packet_content.substr(packet_content.find("\r\n") + 2);
+        char* state = nullptr;
+        for (char* token = strtok_r(headers_str.data(), "\r\n", &state);
+             token != nullptr;
+             token = strtok_r(nullptr, "\r\n", &state)) {
+            std::string line = std::string(token);
+
+            if (const auto splitter = line.find(":"); 
+                splitter != std::string::npos) { // headers
+                
+                std::string key = line.substr(0, splitter);
+                std::string val = line.substr(splitter + 1);
+                if (val.starts_with(" ")) val = val.substr(1);
+
+                headers[key] = val;
+                // printf(">>%s: %s<\n", key.data(), val.data());
+            }
+            else {  // not headers
+            }
+
+        }
+
+
+
         HttpResponse response;
 
         if (method == "GET") {
-            response = handleGet(path);
+            if (path == "/ws") {
+                const auto connection = isGETConnectionUpgrade(headers);
+                const auto ws_key = map_get(headers, "Sec-WebSocket-Key");
+                const auto ws_ver = map_get(headers, "Sec-WebSocket-Version");
+                const auto upgrade = map_get(headers, "Upgrade");
+                
+                if (
+                       version == "HTTP/1.1" 
+                    && connection 
+                    && upgrade 
+                    && *upgrade == "websocket" && ws_ver == "13" 
+                    && ws_key
+                ) {
+                    puts("Rozpoznano próbę websocket.");
+                    const auto accept = calculateWebSocketAccept(*ws_key);
+
+                    if (!accept.empty()) {
+                        response.status = "101 Switching Protocols";
+                        response.additional_headers["Upgrade"] = "websocket";
+                        response.additional_headers["Connection"] = "Upgrade";
+                        response.additional_headers["Sec-WebSocket-Accept"] = accept;
+                    }
+                }
+            }
+            else {
+                response = handleGet(path);
+            }
         }
         else {
             response.body = "Method Not Allowed";
@@ -247,6 +387,10 @@ void socketThread(int clientSocket)
         if (send_response(clientSocket, response) < 0) {
             printf("Send to %d failed.\n", clientSocket);
         }
+        else if (response.status == "101 Switching Protocols") {
+            handleWebSocket(clientSocket);
+        }
+
         break;
     }
 
